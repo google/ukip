@@ -25,15 +25,15 @@ import unittest.mock as mock
 import sys
 import threading
 import unittest
-import ukip
-import evdev
-import pyudev
-import usb
-
 
 sys.modules['evdev'] = mock.MagicMock()
 sys.modules['pyudev'] = mock.MagicMock()
 sys.modules['usb'] = mock.MagicMock()
+
+import evdev
+import pyudev
+import ukip
+import usb
 
 
 # This is needed, because the whole library is (Magic)mocked.
@@ -52,6 +52,19 @@ class UkipTest(unittest.TestCase):
 
     ukip._event_devices_timings = {}
     ukip._event_devices_keystrokes = {}
+    ukip._UKIP_RUN_MODE = ukip.UKIP_AVAILABLE_MODES.HARDENING
+
+    class FakeUsbParentDevice:
+
+      def __init__(self, busnum='001', devnum='002', attributes=None):
+        self.properties = {}
+        if busnum is not None:
+          self.properties['BUSNUM'] = busnum
+        if devnum is not None:
+          self.properties['DEVNUM'] = devnum
+        self.attributes = attributes if attributes is not None else {}
+
+    self.fake_usb_parent_cls = FakeUsbParentDevice
 
     class FakePyudevDevice(object):
       product = None
@@ -59,9 +72,15 @@ class UkipTest(unittest.TestCase):
       action = None
       ID_VENDOR_ID = None
       ID_MODEL_ID = None
+      usb_parent = None
 
       def get(self, attribute):
         return getattr(self, attribute)
+
+      def find_parent(self, subsystem, device_type=None):
+        if subsystem == 'usb' and device_type == 'usb_device':
+          return self.usb_parent
+        return None
 
     class FakeEvent(object):
       value = None
@@ -69,6 +88,9 @@ class UkipTest(unittest.TestCase):
       sec = None
       usec = None
       scancode = None
+
+    self.bus_num = 1
+    self.dev_num = 2
 
     self.pyudev_device = FakePyudevDevice()
     self.pyudev_device.product = 'FakeProduct'
@@ -78,6 +100,9 @@ class UkipTest(unittest.TestCase):
     # Also, the PID (product ID) is called model ID (ID_MODEL_ID).
     self.pyudev_device.ID_VENDOR_ID = '123'
     self.pyudev_device.ID_MODEL_ID = '456'
+    self.pyudev_device.usb_parent = FakeUsbParentDevice(
+        busnum='001', devnum='002'
+    )
 
     self.fake_event = FakeEvent()
     self.fake_event.value = evdev.KeyEvent.key_down
@@ -86,7 +111,10 @@ class UkipTest(unittest.TestCase):
     self.fake_event.usec = 477827
     self.fake_event.scancode = 45
 
-    self.mock_inputdevice = mock.create_autospec(evdev.InputDevice)
+    self.mock_inputdevice = mock.MagicMock()
+    evdev.InputDevice.reset_mock()
+    evdev.InputDevice.side_effect = None
+    evdev.InputDevice.return_value = self.mock_inputdevice
 
     self.mock_pyusb_device = mock.MagicMock()
     self.mock_pyusb_device.product = 'SomeVendor Keyboard'
@@ -94,13 +122,20 @@ class UkipTest(unittest.TestCase):
     self.mock_pyusb_device.idVendor = 123
     self.mock_pyusb_device.idProduct = 456
     self.mock_pyusb_device.is_kernel_driver_active.return_value = True
+    usb.core.find.reset_mock()
+    usb.core.find.side_effect = None
+    usb.core.find.return_value = self.mock_pyusb_device
 
-    self.mock_usb_config = mock.create_autospec(usb.core.Configuration)
+    self.mock_usb_config = mock.MagicMock()
     self.mock_usb_config.bNumInterfaces = 1
 
     self.event_device_path = '/dev/input/event1337'
 
-    evdev.InputDevice.side_effect = None
+    pyudev.Context.reset_mock()
+    pyudev.Context.side_effect = None
+    pyudev.Context().list_devices.return_value = []
+    pyudev.Monitor.from_netlink.reset_mock()
+    pyudev.Monitor.from_netlink.side_effect = None
 
   @mock.patch.object(ukip, 'enforce_monitor_mode', autospec=True)
   def test_check_for_attack_trigger_monitor(self, monitor_mode_mock):
@@ -346,8 +381,8 @@ class UkipTest(unittest.TestCase):
         ukip._event_devices_timings[self.event_device_path])
 
   @mock.patch.object(ukip, 'load_keycodes_from_file', autospec=True)
-  @mock.patch.object(evdev, 'InputDevice', autospec=True)
-  @mock.patch.object(usb.core, 'find', autospec=True)
+  @mock.patch.object(evdev, 'InputDevice')
+  @mock.patch.object(usb.core, 'find')
   def test_monitor_device_thread_library_calls(self, usb_core_find_mock,
                                                input_device_mock,
                                                load_keycodes_from_file_mock):
@@ -356,13 +391,19 @@ class UkipTest(unittest.TestCase):
     vendor_id = int(self.pyudev_device.ID_VENDOR_ID, 16)
     product_id = int(self.pyudev_device.ID_MODEL_ID, 16)
 
-    ukip.monitor_device_thread(self.pyudev_device, vendor_id, product_id)
+    ukip.monitor_device_thread(
+        self.pyudev_device, vendor_id, product_id, self.bus_num, self.dev_num
+    )
 
     load_keycodes_from_file_mock.assert_called()
 
     input_device_mock.assert_called_once_with(self.pyudev_device.device_node)
     usb_core_find_mock.assert_called_once_with(
-        idVendor=vendor_id, idProduct=product_id)
+        idVendor=vendor_id,
+        idProduct=product_id,
+        bus=self.bus_num,
+        address=self.dev_num,
+    )
 
   def test_monitor_device_thread_logging(self):
     """Tests the initial logging of the thread starting function."""
@@ -383,7 +424,9 @@ class UkipTest(unittest.TestCase):
     vendor_id = int(self.pyudev_device.ID_VENDOR_ID, 16)
     product_id = int(self.pyudev_device.ID_MODEL_ID, 16)
 
-    ukip.monitor_device_thread(self.pyudev_device, vendor_id, product_id)
+    ukip.monitor_device_thread(
+        self.pyudev_device, vendor_id, product_id, self.bus_num, self.dev_num
+    )
 
     load_keycodes_from_file_mock.assert_called()
 
@@ -406,11 +449,154 @@ class UkipTest(unittest.TestCase):
     vendor_id = int(self.pyudev_device.ID_VENDOR_ID, 16)
     product_id = int(self.pyudev_device.ID_MODEL_ID, 16)
 
-    ukip.monitor_device_thread(self.pyudev_device, vendor_id, product_id)
+    ukip.monitor_device_thread(
+        self.pyudev_device, vendor_id, product_id, self.bus_num, self.dev_num
+    )
 
     load_keycodes_from_file_mock.assert_called()
 
     logging_mock.warning.assert_called()
+
+  def test_get_usb_bus_and_address_from_properties(self):
+    self.pyudev_device.usb_parent = self.fake_usb_parent_cls(
+        busnum='001', devnum='009'
+    )
+    self.assertEqual(
+        ukip._get_usb_bus_and_address(self.pyudev_device), (1, 9)
+    )
+
+  def test_get_usb_bus_and_address_from_attributes_fallback(self):
+    self.pyudev_device.usb_parent = self.fake_usb_parent_cls(
+        busnum=None,
+        devnum=None,
+        attributes={'busnum': b'2', 'devnum': b'11'},
+    )
+    self.assertEqual(
+        ukip._get_usb_bus_and_address(self.pyudev_device), (2, 11)
+    )
+
+  def test_get_usb_bus_and_address_no_usb_parent(self):
+    self.pyudev_device.usb_parent = None
+    self.assertIsNone(ukip._get_usb_bus_and_address(self.pyudev_device))
+
+  def test_get_usb_bus_and_address_missing_or_invalid(self):
+    for busnum, devnum in [
+        (None, None),
+        ('abc', '002'),
+        ('001', 'xyz'),
+        ('000', '002'),
+        ('001', '000'),
+        ('-1', '002'),
+    ]:
+      with self.subTest(busnum=busnum, devnum=devnum):
+        self.pyudev_device.usb_parent = self.fake_usb_parent_cls(
+            busnum=busnum, devnum=devnum
+        )
+        self.assertIsNone(ukip._get_usb_bus_and_address(self.pyudev_device))
+
+  @mock.patch.object(ukip, 'load_keycodes_from_file', autospec=True)
+  @mock.patch.object(ukip, 'log', autospec=True)
+  def test_monitor_device_thread_device_not_found_returns_early(
+      self, logging_mock, load_keycodes_from_file_mock
+  ):
+    vendor_id = int(self.pyudev_device.ID_VENDOR_ID, 16)
+    product_id = int(self.pyudev_device.ID_MODEL_ID, 16)
+    with mock.patch.object(usb.core, 'find', return_value=None) as find_mock:
+      ukip.monitor_device_thread(
+          self.pyudev_device, vendor_id, product_id, self.bus_num, self.dev_num
+      )
+
+    load_keycodes_from_file_mock.assert_called_once()
+    find_mock.assert_called_once_with(
+        idVendor=vendor_id,
+        idProduct=product_id,
+        bus=self.bus_num,
+        address=self.dev_num,
+    )
+    evdev.InputDevice.assert_not_called()
+    logging_mock.warning.assert_called_once()
+
+  @mock.patch.object(ukip, 'load_keycodes_from_file', autospec=True)
+  @mock.patch.object(ukip, 'log', autospec=True)
+  def test_monitor_device_thread_invalid_bus_or_address(
+      self, logging_mock, load_keycodes_from_file_mock
+  ):
+    vendor_id = int(self.pyudev_device.ID_VENDOR_ID, 16)
+    product_id = int(self.pyudev_device.ID_MODEL_ID, 16)
+    for bus_num, dev_num in [(0, 2), (1, 0), (-1, 2), (None, 2), (1, None)]:
+      with self.subTest(bus_num=bus_num, dev_num=dev_num):
+        logging_mock.reset_mock()
+        usb.core.find.reset_mock()
+        evdev.InputDevice.reset_mock()
+        ukip.monitor_device_thread(
+            self.pyudev_device, vendor_id, product_id, bus_num, dev_num
+        )
+        load_keycodes_from_file_mock.assert_not_called()
+        usb.core.find.assert_not_called()
+        evdev.InputDevice.assert_not_called()
+        logging_mock.warning.assert_called_once()
+
+  @mock.patch.object(ukip, 'check_local_allowlist', autospec=True)
+  @mock.patch.object(ukip, 'load_keycodes_from_file', autospec=True)
+  def test_monitor_device_thread_cloned_vid_pid_detaches_attacker_not_victim(
+      self, load_keycodes_mock, check_allowlist_mock
+  ):
+    ukip._UKIP_RUN_MODE = ukip.UKIP_AVAILABLE_MODES.HARDENING
+    vid = 0x046D
+    pid = 0xC31C
+
+    def build_usb_dev(product, bus, address):
+      cfg = mock.MagicMock()
+      cfg.bNumInterfaces = 1
+      dev = mock.MagicMock()
+      dev.idVendor = vid
+      dev.idProduct = pid
+      dev.product = product
+      dev.bus = bus
+      dev.address = address
+      dev.is_kernel_driver_active.return_value = True
+      dev.__iter__.side_effect = lambda: iter([cfg])
+      return dev
+
+    legit_dev = build_usb_dev('Real Keyboard', bus=1, address=4)
+    evil_dev = build_usb_dev('Attacker HID', bus=1, address=9)
+    usb_devices = [legit_dev, evil_dev]
+
+    def fake_find(**kwargs):
+      for candidate in usb_devices:
+        if all(getattr(candidate, k, None) == v for k, v in kwargs.items()):
+          return candidate
+      return None
+
+    events = []
+    for i in range(ukip.KEYSTROKE_WINDOW):
+      event = mock.MagicMock()
+      event.value = evdev.KeyEvent.key_down
+      event.type = evdev.ecodes.EV_KEY
+      event.sec = 10
+      event.usec = 1000 * i
+      event.scancode = 45
+      events.append(event)
+
+    local_input = mock.MagicMock()
+    local_input.leds.return_value = []
+    local_input.active_keys.return_value = []
+    local_input.read_loop.return_value = events
+
+    load_keycodes_mock.return_value = ukip.KeycodesReturn(
+        lower_codes={45: 'a'}, capped_codes={45: 'A'}
+    )
+    check_allowlist_mock.return_value = ukip.AllowlistConfigReturn(
+        allowlist=[], device_present=False
+    )
+
+    with mock.patch.object(evdev, 'InputDevice', return_value=local_input):
+      with mock.patch.object(evdev, 'categorize', side_effect=lambda e: e):
+        with mock.patch.object(usb.core, 'find', side_effect=fake_find):
+          ukip.monitor_device_thread(self.pyudev_device, vid, pid, 1, 9)
+
+    legit_dev.detach_kernel_driver.assert_not_called()
+    evil_dev.detach_kernel_driver.assert_called_once_with(0)
 
   def test_monitor_device_thread_keystroke_in_ms(self):
     """Tests if add_to_ringbuffer was called with the keystroke time in ms."""
@@ -424,8 +610,8 @@ class UkipTest(unittest.TestCase):
     """Tests if add_to_ringbuffer was called with the upper case keystroke."""
     # TODO Implement this test.
 
-  @mock.patch.object(pyudev, 'Context', autospec=True)
-  @mock.patch.object(pyudev.Monitor, 'from_netlink', autospec=True)
+  @mock.patch.object(pyudev, 'Context')
+  @mock.patch.object(pyudev.Monitor, 'from_netlink')
   def test_init_device_list_library_calls(self, netlink_mock, context_mock):
     """Tests if the initial library calls are made."""
 
@@ -433,6 +619,35 @@ class UkipTest(unittest.TestCase):
 
     self.assertEqual(context_mock.call_count, 1)
     self.assertEqual(netlink_mock.call_count, 1)
+
+  @mock.patch.object(threading, 'Thread', autospec=True)
+  def test_init_device_list_passes_bus_and_address_to_thread(self, thread_mock):
+    pyudev.Context().list_devices.return_value = [self.pyudev_device]
+    vendor_id = int(self.pyudev_device.ID_VENDOR_ID, 16)
+    product_id = int(self.pyudev_device.ID_MODEL_ID, 16)
+
+    device_count = ukip.init_device_list()
+
+    self.assertEqual(device_count, 1)
+    thread_mock.assert_called_once_with(
+        target=ukip.monitor_device_thread,
+        args=(self.pyudev_device, vendor_id, product_id, 1, 2),
+    )
+    thread_mock.return_value.start.assert_called_once_with()
+
+  @mock.patch.object(ukip, 'log', autospec=True)
+  @mock.patch.object(threading, 'Thread', autospec=True)
+  def test_init_device_list_skips_device_without_usb_parent(
+      self, thread_mock, logging_mock
+  ):
+    self.pyudev_device.usb_parent = None
+    pyudev.Context().list_devices.return_value = [self.pyudev_device]
+
+    device_count = ukip.init_device_list()
+
+    self.assertEqual(device_count, 0)
+    thread_mock.assert_not_called()
+    logging_mock.warning.assert_called_once()
 
   def test_init_device_list_exceptions(self):
     """Tests if exceptions were raised (ValueError and DeviceError)."""
@@ -458,8 +673,9 @@ class UkipTest(unittest.TestCase):
     """Tests if no arguments were provided to main."""
     # TODO Implement this test.
 
-  @mock.patch.object(pyudev.Monitor, 'from_netlink', autospec=True)
-  def test_main_filter_by(self, netlink_mock):
+  @mock.patch.object(threading, 'Thread', autospec=True)
+  @mock.patch.object(pyudev.Monitor, 'from_netlink')
+  def test_main_filter_by(self, netlink_mock, unused_thread_mock):
     """Tests if the monitor filter_by was actually called."""
 
     monitor_mock = mock.MagicMock()
@@ -471,6 +687,41 @@ class UkipTest(unittest.TestCase):
 
     calls = [mock.call(subsystem='input'), mock.call(subsystem='input')]
     monitor_mock.filter_by.assert_has_calls(calls)
+
+  @mock.patch.object(ukip, 'init_device_list', return_value=1, autospec=True)
+  @mock.patch.object(threading, 'Thread', autospec=True)
+  def test_main_passes_bus_and_address_to_thread(
+      self, thread_mock, unused_init_mock
+  ):
+    monitor_mock = mock.MagicMock()
+    pyudev.Monitor.from_netlink.return_value = monitor_mock
+    monitor_mock.poll.side_effect = [self.pyudev_device, None]
+    vendor_id = int(self.pyudev_device.ID_VENDOR_ID, 16)
+    product_id = int(self.pyudev_device.ID_MODEL_ID, 16)
+
+    ukip.main(['ukip.py'])
+
+    thread_mock.assert_called_once_with(
+        target=ukip.monitor_device_thread,
+        args=(self.pyudev_device, vendor_id, product_id, 1, 2),
+    )
+    thread_mock.return_value.start.assert_called_once_with()
+
+  @mock.patch.object(ukip, 'init_device_list', return_value=1, autospec=True)
+  @mock.patch.object(ukip, 'log', autospec=True)
+  @mock.patch.object(threading, 'Thread', autospec=True)
+  def test_main_skips_device_without_usb_parent(
+      self, thread_mock, logging_mock, unused_init_mock
+  ):
+    self.pyudev_device.usb_parent = None
+    monitor_mock = mock.MagicMock()
+    pyudev.Monitor.from_netlink.return_value = monitor_mock
+    monitor_mock.poll.side_effect = [self.pyudev_device, None]
+
+    ukip.main(['ukip.py'])
+
+    thread_mock.assert_not_called()
+    logging_mock.warning.assert_called_once()
 
   @mock.patch.object(builtins, 'open', autospec=True)
   def test_check_local_allowlist(self, open_mock):

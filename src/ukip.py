@@ -29,7 +29,7 @@ import attr
 import enum
 import evdev
 import pyudev
-from typing import Text
+from typing import Optional, Text, Tuple
 import usb
 
 
@@ -398,8 +398,53 @@ def load_keycodes_from_file() -> KeycodesReturn:
   return KeycodesReturn(lower_codes=lowcodes, capped_codes=capscodes)
 
 
-def monitor_device_thread(device: pyudev.Device, vendor_id: int,
-                          product_id: int) -> None:
+def _get_usb_bus_and_address(
+    device: pyudev.Device,
+) -> Optional[Tuple[int, int]]:
+  """Extracts the kernel-assigned USB bus number and device address.
+
+  Traverses from an input event device to its parent ``usb_device`` node and
+  reads the non-spoofable bus number and device address assigned by the kernel.
+
+  Args:
+    device: A pyudev device representing an input event node.
+
+  Returns:
+    A ``(bus_num, dev_num)`` tuple of positive integers, or ``None`` if the
+    parent USB device or its bus/address cannot be determined.
+  """
+  usb_device = device.find_parent('usb', 'usb_device')
+  if usb_device is None:
+    return None
+
+  bus_num_raw = usb_device.properties.get('BUSNUM')
+  dev_num_raw = usb_device.properties.get('DEVNUM')
+  if not bus_num_raw or not dev_num_raw:
+    bus_num_raw = usb_device.attributes.get('busnum')
+    dev_num_raw = usb_device.attributes.get('devnum')
+
+  if not bus_num_raw or not dev_num_raw:
+    return None
+
+  try:
+    bus_num = int(bus_num_raw)
+    dev_num = int(dev_num_raw)
+  except (TypeError, ValueError):
+    return None
+
+  if bus_num <= 0 or dev_num <= 0:
+    return None
+
+  return (bus_num, dev_num)
+
+
+def monitor_device_thread(
+    device: pyudev.Device,
+    vendor_id: int,
+    product_id: int,
+    bus_num: Optional[int],
+    dev_num: Optional[int],
+) -> None:
   """Monitor a given USB device for occurring KEY_DOWN events.
 
   Creates a passive reading loop over a given event device and waits for
@@ -410,6 +455,8 @@ def monitor_device_thread(device: pyudev.Device, vendor_id: int,
     device: The event device in (/dev/input/*).
     vendor_id: The vendor ID of the device.
     product_id: The product ID of the device.
+    bus_num: The kernel-assigned USB bus number of the device.
+    dev_num: The kernel-assigned USB device address on the bus.
 
   Raises:
     OSError: If the given USB device cannot be found or if the OS receives
@@ -417,14 +464,39 @@ def monitor_device_thread(device: pyudev.Device, vendor_id: int,
              the evdev lib.
     StopIteration: If the iteration of the usb device tree breaks.
   """
+  if bus_num is None or dev_num is None or bus_num <= 0 or dev_num <= 0:
+    log.warning(
+        'Invalid USB bus (%s) or address (%s) for %s; refusing to monitor.',
+        bus_num,
+        dev_num,
+        device.device_node,
+    )
+    return
+
   keycodes = load_keycodes_from_file()
   lowcodes = keycodes.lower_codes
   capscodes = keycodes.capped_codes
 
   try:
     try:
+      dev = usb.core.find(
+          idVendor=vendor_id,
+          idProduct=product_id,
+          bus=bus_num,
+          address=dev_num,
+      )
+      if dev is None:
+        log.warning(
+            'Could not find USB device for %s with VID %s, PID %s, bus %s, '
+            'address %s.',
+            device.device_node,
+            hex(vendor_id),
+            hex(product_id),
+            bus_num,
+            dev_num,
+        )
+        return
       inputdevice = evdev.InputDevice(device.device_node)
-      dev = usb.core.find(idVendor=vendor_id, idProduct=product_id)
     except (OSError, StopIteration) as mex:
       log.warning(
           'There was an error while starting the thread for device monitoring:'
@@ -507,10 +579,20 @@ def init_device_list() -> int:
             '%s', mex)
         continue
 
+      usb_bus_and_address = _get_usb_bus_and_address(device)
+      if usb_bus_and_address is None:
+        log.warning(
+            'Could not determine USB bus and device address for %s; skipping.',
+            device.device_node,
+        )
+        continue
+      bus_num, dev_num = usb_bus_and_address
+
       try:
         threading.Thread(
             target=monitor_device_thread,
-            args=(device, vendor_id, product_id)).start()
+            args=(device, vendor_id, product_id, bus_num, dev_num),
+        ).start()
         device_count += 1
       except RuntimeError as e:
         log.error(
@@ -551,9 +633,20 @@ def main(argv):
                 ' device: %s', mex)
             continue
 
+          usb_bus_and_address = _get_usb_bus_and_address(device)
+          if usb_bus_and_address is None:
+            log.warning(
+                'Could not determine USB bus and device address for %s;'
+                ' skipping.',
+                device.device_node,
+            )
+            continue
+          bus_num, dev_num = usb_bus_and_address
+
           threading.Thread(
               target=monitor_device_thread,
-              args=(device, vendor_id, product_id)).start()
+              args=(device, vendor_id, product_id, bus_num, dev_num),
+          ).start()
     except:
       log.exception('Error adding new device to monitoring.')
 
